@@ -2,16 +2,41 @@ name: 점심 메뉴 알림
 
 on:
   schedule:
-    - cron: '0 0 * * 1-5'  # 한국시간 오전 9시 (UTC 00:00), 평일만
+    # 평일 한국시간 8:37 / 9:07 / 9:27 / 9:47 / 10:17 / 10:47 에 확인 (UTC 기준으로 적음)
+    # 10시 전에 메뉴를 찾으면 슬랙에 '10:00 예약 전송'을 걸어두고 끝냄
+    # 깃헙 예약 실행이 늦게 돌아도 슬랙이 정확히 10시에 보내줌
+    # 10시까지 메뉴가 안 올라온 날은 찾는 즉시 바로 보냄
+    # 이미 보냈거나 예약한 날은 다음 회차들이 바로 종료
+    - cron: '37 23 * * 0-4'   # 8:37 KST (UTC로는 전날 23:37)
+    - cron: '7 0 * * 1-5'     # 9:07
+    - cron: '27 0 * * 1-5'    # 9:27
+    - cron: '47 0 * * 1-5'    # 9:47
+    - cron: '17 1 * * 1-5'    # 10:17
+    - cron: '47 1 * * 1-5'    # 10:47
+    # 매달 1일: 저장소가 60일 이상 조용하면 GitHub이 예약 실행을 꺼버려서, 이를 막는 용도
+    - cron: '0 3 1 * *'
   workflow_dispatch:
+
+permissions:
+  contents: write   # 보낸 날짜(last_sent.txt) 커밋용
+  actions: write    # 예약 실행 자동 중지 방지용
+
+concurrency:
+  group: lunch-menu
+  cancel-in-progress: false
 
 jobs:
   send-menu:
+    if: github.event.schedule != '0 3 1 * *'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
 
     steps:
       - name: 코드 가져오기
         uses: actions/checkout@v4
+        with:
+          # 앞 회차가 방금 커밋한 last_sent.txt까지 받도록 브랜치 최신본을 가져옴
+          ref: ${{ github.event.repository.default_branch }}
 
       - name: Python 설치
         uses: actions/setup-python@v5
@@ -19,21 +44,43 @@ jobs:
           python-version: '3.11'
 
       - name: Chrome 설치
-        uses: browser-actions/setup-chrome@latest
+        uses: browser-actions/setup-chrome@v1
 
       - name: 패키지 설치
         run: pip install selenium requests pillow
 
       - name: 메뉴 봇 실행
         env:
-          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
+          SLACK_CHANNEL_ID: ${{ secrets.SLACK_CHANNEL_ID }}
           SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
         run: python menu_bot.py
+
+      - name: 보낸 날짜 기록
+        run: |
+          if [ -n "$(git status --porcelain last_sent.txt)" ]; then
+            git config user.name "doobot"
+            git config user.email "github-actions[bot]@users.noreply.github.com"
+            git add last_sent.txt
+            git commit -m "sent $(cat last_sent.txt)"
+            git push
+          fi
 
       - name: 캡처 이미지 저장 (디버그용)
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: menu-image
+          name: menu-image-${{ github.run_id }}
           path: menu_image.jpg
+          if-no-files-found: ignore
+          retention-days: 7
+
+  keepalive:
+    if: github.event.schedule == '0 3 1 * *'
+    runs-on: ubuntu-latest
+    steps:
+      - name: 예약 실행 다시 켜기 (60일 자동 중지 방지)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api -X PUT "repos/${{ github.repository }}/actions/workflows/lunch.yml/enable"
