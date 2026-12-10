@@ -22,7 +22,7 @@ permissions:
   actions: write    # 예약 실행 자동 중지 방지용
 
 concurrency:
-  group: lunch-menu
+  group: lunch-menuv2
   cancel-in-progress: false
 
 jobs:
