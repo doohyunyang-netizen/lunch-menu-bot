@@ -216,24 +216,48 @@ def send_to_slack(menu_text: str):
     text = f"🍽️ *{today} 점심 메뉴*\n{menu_text}"
 
     if SLACK_BOT_TOKEN and SLACK_CHANNEL_ID:
-        now = datetime.now(KST)
-        send_at = now.replace(hour=SEND_HOUR, minute=SEND_MINUTE, second=0, microsecond=0)
-        # 슬랙 예약은 최소 몇십 초 뒤여야 해서 2분 여유를 둠
-        if (send_at - now).total_seconds() > 120:
-            _slack_api("chat.scheduleMessage", {
-                "channel": SLACK_CHANNEL_ID,
-                "text": text,
-                "post_at": int(send_at.timestamp()),
-            })
-            print(f"Slack 예약 완료! {send_at:%H:%M}에 전송됩니다.")
-        else:
-            # 10시 직전이거나 지났으면(메뉴가 늦게 올라온 날) 바로 보냄
-            _slack_api("chat.postMessage", {"channel": SLACK_CHANNEL_ID, "text": text})
-            print("Slack 즉시 전송 완료! (10시 직전/이후라 예약 없이 보냄)")
-        return
+        try:
+            _send_with_token(text)
+            return
+        except Exception as e:
+            if not SLACK_WEBHOOK_URL:
+                raise
+            # 예: invalid_auth (회사 IP 제한으로 토큰이 막힌 경우) → 웹훅으로 대신 보냄
+            print(f"   토큰 전송 실패({e}) → 웹훅으로 보내요.")
 
+    _send_with_webhook(text)
+
+
+def _send_with_token(text: str):
+    """봇 토큰 방식: 10시 전이면 슬랙 예약 전송, 지났으면 즉시 전송"""
+    now = datetime.now(KST)
+    send_at = now.replace(hour=SEND_HOUR, minute=SEND_MINUTE, second=0, microsecond=0)
+    # 슬랙 예약은 최소 몇십 초 뒤여야 해서 2분 여유를 둠
+    if (send_at - now).total_seconds() > 120:
+        _slack_api("chat.scheduleMessage", {
+            "channel": SLACK_CHANNEL_ID,
+            "text": text,
+            "post_at": int(send_at.timestamp()),
+        })
+        print(f"Slack 예약 완료! {send_at:%H:%M}에 전송됩니다.")
+    else:
+        # 10시 직전이거나 지났으면(메뉴가 늦게 올라온 날) 바로 보냄
+        _slack_api("chat.postMessage", {"channel": SLACK_CHANNEL_ID, "text": text})
+        print("Slack 즉시 전송 완료! (10시 직전/이후라 예약 없이 보냄)")
+
+
+def _send_with_webhook(text: str):
+    """웹훅 방식: 회사 IP 제한에 안 걸림. 예약이 안 돼서 10시까지 기다렸다 보냄"""
     if not SLACK_WEBHOOK_URL:
         raise Exception("SLACK_BOT_TOKEN+SLACK_CHANNEL_ID 또는 SLACK_WEBHOOK_URL이 필요해요.")
+
+    # 웹훅은 예약 전송이 안 돼서, 10시 전에 찾았으면 10시까지 기다렸다가 보냄
+    now = datetime.now(KST)
+    send_at = now.replace(hour=SEND_HOUR, minute=SEND_MINUTE, second=0, microsecond=0)
+    wait = (send_at - now).total_seconds()
+    if 0 < wait <= 90 * 60:
+        print(f"   {send_at:%H:%M}까지 {int(wait // 60)}분 기다렸다가 보내요...")
+        time.sleep(wait)
     res = requests.post(SLACK_WEBHOOK_URL, json={"text": text}, timeout=15)
     if res.status_code != 200:
         # 예: channel_is_archived(채널 보관됨), no_service(웹훅 삭제됨), invalid_token
