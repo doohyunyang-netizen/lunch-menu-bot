@@ -22,14 +22,14 @@ permissions:
   actions: write    # 예약 실행 자동 중지 방지용
 
 concurrency:
-  group: lunch-menuv2
+  group: lunch-menu-v2
   cancel-in-progress: false
 
 jobs:
   send-menu:
     if: github.event.schedule != '0 3 1 * *'
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 120   # 웹훅 방식일 때 10시까지 기다리는 시간 포함
 
     steps:
       - name: 코드 가져오기
