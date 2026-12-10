@@ -52,16 +52,13 @@ def mark_sent():
     STATE_FILE.write_text(today_kst().isoformat() + "\n")
 
 
-def get_today_image() -> bytes | None:
-    today = today_kst()
-    today_pattern = f"{str(today.year)[2:]}/{today.month}/{today.day}"
-    print(f"   오늘 날짜 패턴: {today_pattern}")
-
+def get_latest_image() -> bytes | None:
+    """카카오 채널 최신 글의 메뉴 이미지. 오늘 것인지는 Gemini가 사진 속 날짜로 판단."""
     last_error = None
     for attempt in range(1, 4):
         try:
             print(f"   시도 {attempt}/3")
-            return _fetch_image(today_pattern)
+            return _fetch_image()
         except Exception as e:
             last_error = e
             print(f"   실패: {e}")
@@ -72,7 +69,7 @@ def get_today_image() -> bytes | None:
     raise last_error
 
 
-def _fetch_image(today_pattern: str) -> bytes | None:
+def _fetch_image() -> bytes | None:
     opts = Options()
     opts.add_argument("--headless=new")
     opts.add_argument("--no-sandbox")
@@ -94,12 +91,6 @@ def _fetch_image(today_pattern: str) -> bytes | None:
             driver.execute_script("window.scrollBy(0, 300);")
             time.sleep(0.5)
         time.sleep(3)
-
-        body_text = driver.find_element(By.TAG_NAME, "body").text
-        if today_pattern not in body_text:
-            print(f"   오늘({today_pattern}) 게시글이 아직 없어요.")
-            return None
-        print("   오늘 게시글 확인!")
 
         source = driver.page_source
         urls = list(dict.fromkeys(
@@ -128,13 +119,30 @@ def _fetch_image(today_pattern: str) -> bytes | None:
         driver.quit()
 
 
-def extract_menu(image_bytes: bytes) -> str:
-    """Gemini API로 이미지에서 메뉴 추출 (모델 순차 시도)"""
+def parse_menu_date(first_line: str):
+    """'날짜: 26.12.10' 같은 줄에서 날짜를 꺼냄. 못 읽으면 None."""
+    m = re.search(r"(\d{2,4})\s*[./\-년]\s*(\d{1,2})\s*[./\-월]\s*(\d{1,2})", first_line)
+    if not m:
+        return None
+    y, mo, d = (int(x) for x in m.groups())
+    if y < 100:
+        y += 2000
+    try:
+        return datetime(y, mo, d).date()
+    except ValueError:
+        return None
+
+
+def extract_menu(image_bytes: bytes) -> str | None:
+    """Gemini API로 이미지에서 메뉴 추출 (모델 순차 시도).
+    사진 속 날짜가 오늘이 아니면 None (아직 오늘 메뉴가 안 올라온 것)."""
     b64 = base64.standard_b64encode(image_bytes).decode("utf-8")
 
     text_prompt = (
-        "이 이미지는 오늘의 구내식당 메뉴판입니다. "
-        "이미지에 보이는 메뉴를 아래 형식으로 보기 좋게 정리해 주세요.\n\n"
+        "이 이미지는 구내식당 메뉴판입니다.\n"
+        "첫 줄에는 이미지에 적힌 날짜를 '날짜: YY.MM.DD' 형식으로 쓰세요 "
+        "(예: 26.12.10.목 → '날짜: 26.12.10'). 날짜가 안 보이면 '날짜: 없음'.\n"
+        "둘째 줄부터 이미지에 보이는 메뉴를 아래 형식으로 보기 좋게 정리해 주세요.\n\n"
         "형식 예시:\n"
         "🍜 국/찌개: 감자탕\n"
         "🍗 메인: 순살닭다리살양념볶음, 통살후르츠탕수육\n"
@@ -142,7 +150,9 @@ def extract_menu(image_bytes: bytes) -> str:
         "🥗 샐러드: 양배추샐러드\n"
         "🥒 김치/반찬: 수제깍두기, 콩나물무침, 배추김치\n"
         "🍰 후식: 필라델피아크림치즈, 누텔라쵸코, 제철과일\n"
-        "☕ 음료: 매실차, 보리차, 믹스커피\n\n"
+        "☕ 음료: 매실차, 보리차, 믹스커피\n"
+        "🌙 저녁: 김치찌개/된장찌개 (17:30~20:30, 돌판고기 ~22:00)\n\n"
+        "메뉴판에 번호만 매겨져 있으면 음식 종류를 보고 알맞은 항목으로 나누세요. "
         "인사말이나 설명 문장 없이 위 형식의 줄만 출력하세요. "
         "마크다운 굵게(**)는 쓰지 마세요. "
         "이미지에 없는 항목은 생략하고, "
@@ -170,7 +180,18 @@ def extract_menu(image_bytes: bytes) -> str:
         print(f"   응답코드: {res.status_code}")
         if res.status_code == 200:
             text = res.json()["candidates"][0]["content"]["parts"][0]["text"].strip()
-            return text.replace("**", "")
+            text = text.replace("**", "")
+            first, _, rest = text.partition("\n")
+            menu_date = parse_menu_date(first)
+            print(f"   사진 속 날짜: {first.strip()} → {menu_date}")
+            if menu_date is None:
+                # 날짜를 못 읽은 날은 그냥 보냄 (최신 글이라 대부분 오늘 것)
+                print("   날짜를 못 읽었지만 최신 글이라 그대로 보내요.")
+                return (rest if first.strip().startswith("날짜") else text).strip()
+            if menu_date != today_kst():
+                print(f"   최신 메뉴가 오늘({today_kst()}) 것이 아니에요. 다음 회차에 다시 확인.")
+                return None
+            return rest.strip()
         print(f"   실패: {res.text[:200]}")
 
     raise Exception("모든 Gemini 모델 시도 실패")
@@ -225,17 +246,20 @@ def main():
         print("오늘은 이미 보냈어요. 종료합니다.")
         return
 
-    print("1) 오늘 게시글 이미지 가져오는 중...")
-    img = get_today_image()
+    print("1) 최신 게시글 이미지 가져오는 중...")
+    img = get_latest_image()
 
     if img is None:
-        print("   오늘 게시글이 아직 없어 종료합니다. (다음 예약 시간에 다시 확인)")
+        print("   이미지를 못 찾아 종료합니다. (다음 예약 시간에 다시 확인)")
         return
 
     print(f"   완료 ({len(img):,} bytes)")
 
     print("2) Gemini로 메뉴 분석 중...")
     menu = extract_menu(img)
+    if menu is None:
+        print("   오늘 메뉴가 아직 없어 종료합니다. (다음 예약 시간에 다시 확인)")
+        return
     print("   추출된 메뉴:\n", menu)
 
     print("3) Slack으로 전송 중...")
